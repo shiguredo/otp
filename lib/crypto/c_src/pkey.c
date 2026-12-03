@@ -66,6 +66,76 @@ static int get_pkey_sign_options(ErlNifEnv *env,
                                  const struct pkey_type_t *pkey_type,
                                  const EVP_MD *md, PKeySignOptions *opt,
                                  ERL_NIF_TERM *err_return);
+#if defined(HAS_AWSLC) && defined(HAVE_ML_DSA)
+static int get_pkey_from_raw_aws_lc(ErlNifEnv *env,
+                                    ERL_NIF_TERM key,
+                                    enum pkey_format_t pkey_format,
+                                    const struct pkey_type_t *pkey_type,
+                                    EVP_PKEY **pkey_p,
+                                    int key_arg_num,
+                                    ERL_NIF_TERM *err_return)
+{
+    ErlNifBinary keyb;
+    ERL_NIF_TERM key_bin = key;
+    const ERL_NIF_TERM *tpl_array;
+    int tpl_arity;
+    bool is_seed = false;
+
+    if (!pkey_type || pkey_type->evp_pkey_id != EVP_PKEY_PQDSA) {
+        assign_goto(*err_return, err, EXCP_BADARG_N(env, 0, "Bad algorithm"));
+    }
+
+    if (pkey_format != PKEY_PUB) {
+        if (enif_get_tuple(env, key, &tpl_arity, &tpl_array)
+            && tpl_arity == 2) {
+            if (tpl_array[0] == atom_seed) {
+                if (!pkey_type->allow_seed) {
+                    assign_goto(*err_return, err, EXCP_BADARG_N(env, key_arg_num, "Seed key not allowed"));
+                }
+                is_seed = true;
+            }
+            else if (tpl_array[0] != atom_expandedkey) {
+                assign_goto(*err_return, err, EXCP_BADARG_N(env, key_arg_num, "Invalid key tuple format"));
+            }
+            key_bin = tpl_array[1];
+        }
+    }
+
+    if (!enif_inspect_binary(env, key_bin, &keyb)) {
+        assign_goto(*err_return, err, EXCP_BADARG_N(env, key_arg_num, "Invalid key"));
+    }
+
+    if (pkey_format == PKEY_PUB) {
+        *pkey_p = EVP_PKEY_pqdsa_new_raw_public_key(pkey_type->aws_lc_nid,
+                                                    keyb.data, keyb.size);
+    }
+    else {
+        /*
+         * AWS-LC detects ML-DSA seeds and expanded keys by length. Reject
+         * combinations that do not match the caller's tag so that AWS-LC and
+         * OpenSSL accept the same inputs.
+         */
+        if (is_seed && keyb.size != 32) {
+            assign_goto(*err_return, err, EXCP_BADARG_N(env, key_arg_num, "Invalid seed length"));
+        }
+        if (!is_seed && keyb.size == 32) {
+            assign_goto(*err_return, err, EXCP_BADARG_N(env, key_arg_num, "Invalid expanded key length"));
+        }
+        *pkey_p = EVP_PKEY_pqdsa_new_raw_private_key(pkey_type->aws_lc_nid,
+                                                     keyb.data, keyb.size);
+    }
+
+    if (!*pkey_p) {
+        assign_goto(*err_return, err, EXCP_ERROR_N(env, key_arg_num, "Can't create PKEY from raw key"));
+    }
+
+    return 1;
+
+ err:
+    return 0;
+}
+#endif
+
 static int get_pkey_private_key(ErlNifEnv *env,
                                const ERL_NIF_TERM argv[],
                                int algorithm_arg_num, int key_arg_num,
@@ -89,6 +159,29 @@ static size_t size_of_RSA(EVP_PKEY *pkey);
 
 struct pkey_type_t pkey_types[] = {
 #ifdef HAVE_ML_DSA
+# ifdef HAS_AWSLC
+    {
+        .name.atom_str = "mldsa44",
+        .evp_pkey_id = EVP_PKEY_PQDSA,
+        .aws_lc_nid = NID_MLDSA44,
+        .sign.alg_str = "mldsa44",
+        .allow_seed = true
+    },
+    {
+        .name.atom_str = "mldsa65",
+        .evp_pkey_id = EVP_PKEY_PQDSA,
+        .aws_lc_nid = NID_MLDSA65,
+        .sign.alg_str = "mldsa65",
+        .allow_seed = true
+    },
+    {
+        .name.atom_str = "mldsa87",
+        .evp_pkey_id = EVP_PKEY_PQDSA,
+        .aws_lc_nid = NID_MLDSA87,
+        .sign.alg_str = "mldsa87",
+        .allow_seed = true
+    },
+# else
     {
         .name.atom_str = "mldsa44",
         .evp_pkey_id = EVP_PKEY_ML_DSA_44,
@@ -107,6 +200,7 @@ struct pkey_type_t pkey_types[] = {
         .sign.alg_str = "mldsa87",
         .allow_seed = true
     },
+# endif
 #endif
 #ifdef HAVE_SLH_DSA
     {
@@ -533,7 +627,13 @@ static int get_pkey_private_key(ErlNifEnv *env,
 #endif
 
     } else {
-#ifndef HAS_3_0_API
+#if defined(HAS_AWSLC) && defined(HAVE_ML_DSA)
+        if (!get_pkey_from_raw_aws_lc(env, argv[key_arg_num], PKEY_PRIV,
+                                      pkey_type, pkey, key_arg_num,
+                                      err_return)) {
+            goto err;
+        }
+#elif !defined(HAS_3_0_API)
         assign_goto(*err_return, err, EXCP_BADARG_N(env, algorithm_arg_num, "Bad algorithm"));
 #else
         enum pkey_format_t pkey_format = PKEY_PRIV;
@@ -724,7 +824,13 @@ static int get_pkey_public_key(ErlNifEnv *env,
         assign_goto(*err_return, err, EXCP_NOTSUP_N(env, algorithm_arg_num, "DSA not supported"));
 #endif
     } else {
-#ifdef HAS_3_0_API
+#if defined(HAS_AWSLC) && defined(HAVE_ML_DSA)
+        if (!get_pkey_from_raw_aws_lc(env, argv[key_arg_num], PKEY_PUB,
+                                      pkey_type, pkey, key_arg_num,
+                                      err_return)) {
+            goto err;
+        }
+#elif defined(HAS_3_0_API)
         if (!get_pkey_from_octet_string(env, argv[algorithm_arg_num], argv[key_arg_num],
                                         PKEY_PUB, pkey_type, pkey, err_return)) {
             goto err;
@@ -785,6 +891,9 @@ ERL_NIF_TERM pkey_sign_nif(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     ErlNifBinary sig_bin; /* signature */
     unsigned char *tbs = NULL; /* data to be signed */
     size_t tbslen = 0;
+#if defined(HAS_AWSLC) && defined(HAS_EVP_PKEY_CTX)
+    EVP_MD_CTX *pq_mdctx = NULL;
+#endif
 
 #ifndef HAS_ENGINE_SUPPORT
     if (enif_is_map(env, argv[3]))
@@ -800,6 +909,32 @@ ERL_NIF_TERM pkey_sign_nif(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
     if (!get_pkey_private_key(env, argv, 0, 3, pkey_type, &pkey, &ret))
         goto err; /* An exception is present in ret */
 
+#if defined(HAS_AWSLC) && defined(HAS_EVP_PKEY_CTX)
+    if (pkey_type && pkey_type->evp_pkey_id == EVP_PKEY_PQDSA) {
+        /*
+         * AWS-LC has no EVP_SIGNATURE/sign_message interface. Sign the
+         * prepared data (the message, or the precomputed digest when the
+         * caller passed one) with the one-shot ML-DSA interface.
+         */
+        if ((pq_mdctx = EVP_MD_CTX_new()) == NULL)
+            assign_goto(ret, err, EXCP_ERROR(env, "Can't EVP_MD_CTX_new"));
+
+        if (EVP_DigestSignInit(pq_mdctx, NULL, NULL, NULL, pkey) != 1)
+            assign_goto(ret, err, EXCP_ERROR(env, "Can't EVP_DigestSignInit"));
+        if (EVP_DigestSign(pq_mdctx, NULL, &siglen, tbs, tbslen) != 1)
+            assign_goto(ret, err, EXCP_ERROR(env, "Can't EVP_DigestSign"));
+        if (!enif_alloc_binary(siglen, &sig_bin))
+            assign_goto(ret, err, EXCP_ERROR(env, "Can't allocate binary"));
+        sig_bin_alloc = 1;
+
+        if (EVP_DigestSign(pq_mdctx, sig_bin.data, &siglen, tbs, tbslen) != 1)
+            assign_goto(ret, err, EXCP_ERROR(env, "Can't EVP_DigestSign"));
+
+        EVP_MD_CTX_free(pq_mdctx);
+        pq_mdctx = NULL;
+    }
+    else
+#endif
     if (argv[0] == atom_eddsa) {
 # ifdef HAVE_EDDSA
         if (!FIPS_MODE()) {
@@ -901,6 +1036,10 @@ ERL_NIF_TERM pkey_sign_nif(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
         EVP_PKEY_CTX_free(ctx);
     if (pkey)
         EVP_PKEY_free(pkey);
+#if defined(HAS_AWSLC) && defined(HAS_EVP_PKEY_CTX)
+    if (pq_mdctx)
+        EVP_MD_CTX_free(pq_mdctx);
+#endif
     return ret;
 
     /* End of HAS_EVP_PKEY_CTX */
@@ -1012,6 +1151,9 @@ ERL_NIF_TERM pkey_verify_nif(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]
     unsigned char *tbs = NULL; /* data to be signed */
     size_t tbslen = 0;
     ERL_NIF_TERM ret = atom_undefined;
+#if defined(HAS_AWSLC) && defined(HAS_EVP_PKEY_CTX)
+    EVP_MD_CTX *pq_mdctx = NULL;
+#endif
 
 #ifdef HAS_EVP_PKEY_CTX
     struct pkey_type_t *pkey_type = get_pkey_type(argv[0]);
@@ -1030,7 +1172,6 @@ ERL_NIF_TERM pkey_verify_nif(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]
     if (enif_is_map(env, argv[3]))
         assign_goto(ret, err, EXCP_BADARG_N(env, 3, "No engine support"));
 #endif
-
     if (!get_pkey_sign_digest(env, argv, 0, 1, 2, pkey_type, md_value, &md, &tbs, &tbslen, &ret))
         goto err; /* An exception is present in ret */
 
@@ -1044,6 +1185,22 @@ ERL_NIF_TERM pkey_verify_nif(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]
     if (!get_pkey_public_key(env, argv, 0, 4, pkey_type, &pkey, &ret))
         goto err; /* An exception is present in ret */
 
+#if defined(HAS_AWSLC) && defined(HAS_EVP_PKEY_CTX)
+    if (pkey_type && pkey_type->evp_pkey_id == EVP_PKEY_PQDSA) {
+        /* See pkey_sign_nif() for why this is the one-shot message API. */
+        if ((pq_mdctx = EVP_MD_CTX_new()) == NULL)
+            assign_goto(ret, err, EXCP_ERROR(env, "Can't EVP_MD_CTX_new"));
+
+        if (EVP_DigestVerifyInit(pq_mdctx, NULL, NULL, NULL, pkey) != 1)
+            assign_goto(ret, err, EXCP_ERROR(env, "Can't EVP_DigestVerifyInit"));
+
+        result = EVP_DigestVerify(pq_mdctx, sig_bin.data, sig_bin.size, tbs, tbslen);
+
+        EVP_MD_CTX_free(pq_mdctx);
+        pq_mdctx = NULL;
+    }
+    else
+#endif
     if (argv[0] == atom_eddsa) {
 # ifdef HAVE_EDDSA
         EVP_MD_CTX *mdctx = NULL;
@@ -1118,6 +1275,10 @@ err:
         EVP_PKEY_CTX_free(ctx);
     if (pkey)
         EVP_PKEY_free(pkey);
+#if defined(HAS_AWSLC) && defined(HAS_EVP_PKEY_CTX)
+    if (pq_mdctx)
+        EVP_MD_CTX_free(pq_mdctx);
+#endif
 
     return ret;
 

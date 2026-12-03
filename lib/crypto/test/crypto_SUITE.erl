@@ -1401,17 +1401,17 @@ crypto_enc_test(Bin, AAD, Cnt) ->
 
 %%--------------------------------------------------------------------
 encapsulate(_Config) ->
-    case openssl_version() of
-        V when is_tuple(V), V >= {3,5,0} ->
-            KEM_algs = [mlkem512, mlkem768, mlkem1024],
-            Supported = crypto:supports(kems),
+    KEM_algs = [mlkem512, mlkem768, mlkem1024],
+    Supported = crypto:supports(kems),
+    case [Alg || Alg <- KEM_algs, lists:member(Alg, Supported)] of
+        [] ->
+            {skip, "Requires ML-KEM support"};
+        SupportedAlgs ->
             [begin
                  true = lists:member(Alg, Supported),
                  encap_decap(Alg)
-             end || Alg <- KEM_algs],
-            ok;
-        _ ->
-            {skip, "Requires OpenSSL 3.5 "}
+             end || Alg <- SupportedAlgs],
+            ok
     end.
 
 encap_decap(Alg) ->
@@ -1419,37 +1419,146 @@ encap_decap(Alg) ->
     {Pub, Priv} = crypto:generate_key(Alg, []),
     {Pub, Priv} = crypto:generate_key(Alg, [], Priv),
     {Secret, Encap} = crypto:encapsulate_key(Alg, Pub),
+    {PubSize, PrivSize, EncapSize} = pq_sizes(Alg),
+    PubSize = byte_size(Pub),
+    PrivSize = byte_size(Priv),
+    EncapSize = byte_size(Encap),
     Secret2 = crypto:decapsulate_key(Alg, Priv, Encap),
     {Secret2,Secret} = {Secret,Secret2},
+    <<PrivByte, PrivRest/binary>> = Priv,
+    BadPriv = <<(PrivByte bxor 1), PrivRest/binary>>,
+    ok = expect_error(fun() -> crypto:generate_key(Alg, [], BadPriv) end),
+    ok = expect_error(fun() -> crypto:decapsulate_key(Alg, BadPriv, Encap) end),
+    <<EncapByte, EncapRest/binary>> = Encap,
+    BadEncap = <<(EncapByte bxor 1), EncapRest/binary>>,
+    %% ML-KEM rejects a corrupt ciphertext implicitly, not with an error.
+    BadSecret = crypto:decapsulate_key(Alg, Priv, BadEncap),
+    true = BadSecret =/= Secret,
+    true = is_binary(BadSecret),
+    32 = byte_size(BadSecret),
+    BadSecret = crypto:decapsulate_key(Alg, Priv, BadEncap),
+    ShortEncap = binary:part(Encap, 0, byte_size(Encap) - 1),
+    LongEncap = <<Encap/binary, 0>>,
+    ok = expect_error(fun() -> crypto:decapsulate_key(Alg, Priv, ShortEncap) end),
+    ok = expect_error(fun() -> crypto:decapsulate_key(Alg, Priv, LongEncap) end),
+    ok = expect_error(fun() -> crypto:generate_key(Alg, [], <<>>) end),
+    ok = expect_error(fun() -> crypto:encapsulate_key(Alg, <<>>) end),
+    ok = expect_error(fun() -> crypto:decapsulate_key(Alg, <<>>, <<>>) end),
     ok.
+
+expect_error(Fun) ->
+    try Fun() of
+        _ ->
+            ct:fail(expected_error)
+    catch
+        error:{Tag, _FileInfo, _Description}
+          when Tag =:= badarg; Tag =:= error ->
+            ok;
+        error:Reason ->
+            ct:fail({unexpected_error, Reason})
+    end.
 
 %%--------------------------------------------------------------------
 sign_verify_oqs(_Config) ->
-    case openssl_version() of
-        V when is_tuple(V), V >= {3,5,0} ->
-            Supported = crypto:supports(public_keys),
+    Algs =
+        case openssl_version() of
+            awslc ->
+                quantum_sign_ciphers(awslc);
+            V when is_tuple(V), V >= {3,5,0} ->
+                quantum_sign_ciphers();
+            _ ->
+                []
+        end,
+    Supported = crypto:supports(public_keys),
+    case [Alg || Alg <- Algs, lists:member(Alg, Supported)] of
+        [] ->
+            {skip, "Requires ML-DSA or SLH-DSA support"};
+        SupportedAlgs ->
             [begin
                  true = lists:member(Alg, Supported),
                  sign_verify_oqs_do(Alg)
-             end
-             || Alg <- quantum_sign_ciphers()],
-            ok;
-        _ ->
-            {skip, "Requires OpenSSL 3.5"}
+             end || Alg <- SupportedAlgs],
+            ok
     end.
 
 sign_verify_oqs_do(Alg) ->
     io:format("Alg = ~p\n", [Alg]),
     {Pub, Priv} = crypto:generate_key(Alg, []),
     {Pub, Priv} = crypto:generate_key(Alg, [], Priv),
+    case pq_sizes(Alg) of
+        {PubSize, PrivSize, _} ->
+            PubSize = byte_size(Pub),
+            PrivSize = byte_size(Priv);
+        _ ->
+            ok
+    end,
     Msg = "Hejsan",
     [begin
          io:format("Hash = ~p\n", [Hash]),
          Sign = crypto:sign(Alg, Hash, Msg, {expandedkey,Priv}),
+         case pq_sizes(Alg) of
+             {_, _, SigSize} ->
+                 SigSize = byte_size(Sign);
+             _ ->
+                 ok
+         end,
          true = crypto:verify(Alg, Hash, Msg, Sign, Pub)
      end
      || Hash <- [none, sha]],
+    mldsa_key_tests(Alg, Pub, Priv, Msg),
     ok.
+
+mldsa_key_tests(Alg, Pub, Priv, Msg) ->
+    case lists:member(Alg, [mldsa44, mldsa65, mldsa87]) of
+        false ->
+            ok;
+        true ->
+            Seed = crypto:strong_rand_bytes(32),
+            Seed31 = binary:part(Seed, 0, 31),
+            Seed33 = <<Seed/binary, 0>>,
+            ok = expect_error(fun() -> crypto:sign(Alg, none, Msg, {seed, Priv}) end),
+            ok = expect_error(fun() -> crypto:sign(Alg, none, Msg, {expandedkey, Seed}) end),
+            ok = expect_error(fun() -> crypto:sign(Alg, none, Msg, Seed) end),
+            ok = expect_error(fun() -> crypto:sign(Alg, none, Msg, {seed, Seed31}) end),
+            ok = expect_error(fun() -> crypto:sign(Alg, none, Msg, {seed, Seed33}) end),
+            RawSig = crypto:sign(Alg, none, Msg, Priv),
+            true = crypto:verify(Alg, none, Msg, RawSig, Pub),
+            <<RawByte, RawRest/binary>> = RawSig,
+            BadRaw = <<(RawByte bxor 1), RawRest/binary>>,
+            false = crypto:verify(Alg, none, Msg, BadRaw, Pub),
+            false = crypto:verify(Alg, none, <<"other">>, RawSig, Pub),
+            false = crypto:verify(Alg, none, Msg,
+                                   binary:part(RawSig, 0, byte_size(RawSig) - 1),
+                                   Pub),
+            ok = expect_error(fun() ->
+                                      crypto:verify(
+                                        Alg, none, Msg, RawSig,
+                                        binary:part(Pub, 0, byte_size(Pub) - 1))
+                              end),
+            case openssl_version() of
+                awslc ->
+                    {SeedPub, SeedPriv} = crypto:generate_key(Alg, [], Seed),
+                    {SeedPubSize, SeedPrivSize, _} = pq_sizes(Alg),
+                    SeedPubSize = byte_size(SeedPub),
+                    SeedPrivSize = byte_size(SeedPriv),
+                    {SeedPub, SeedPriv} = crypto:generate_key(Alg, [], SeedPriv),
+                    SeedSig = crypto:sign(Alg, none, Msg, {seed, Seed}),
+                    true = crypto:verify(Alg, none, Msg, SeedSig, SeedPub),
+                    SeedSig2 = crypto:sign(Alg, none, Msg, SeedPriv),
+                    true = crypto:verify(Alg, none, Msg, SeedSig2, SeedPub);
+                _ ->
+                    ok
+            end,
+            ok
+    end.
+
+pq_sizes(mlkem512) -> {800, 1632, 768};
+pq_sizes(mlkem768) -> {1184, 2400, 1088};
+pq_sizes(mlkem1024) -> {1568, 3168, 1568};
+pq_sizes(mldsa44) -> {1312, 2560, 2420};
+pq_sizes(mldsa65) -> {1952, 4032, 3309};
+pq_sizes(mldsa87) -> {2592, 4896, 4627};
+pq_sizes(_) -> undefined.
 
 %% Supported by OpenSSL 3.5
 quantum_sign_ciphers() ->
@@ -1469,6 +1578,9 @@ quantum_sign_ciphers() ->
      slh_dsa_shake_256f,
      slh_dsa_sha2_256s,
      slh_dsa_sha2_256f].
+
+quantum_sign_ciphers(awslc) ->
+    [mldsa44, mldsa65, mldsa87].
 
 %%--------------------------------------------------------------------
 use_all_ec_sign_verify(_Config) ->
