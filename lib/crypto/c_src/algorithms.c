@@ -24,9 +24,11 @@
 #include "algorithms.h"
 #include "cipher.h"
 #include "mac.h"
+#if defined(HAS_3_0_API) || defined(HAS_AWSLC)
+#include "pkey.h"
+#endif
 #ifdef HAS_3_0_API
 #include "digest.h"
-#include "pkey.h"
 #endif
 
 #ifdef HAS_3_0_API
@@ -171,7 +173,7 @@ ERL_NIF_TERM pubkey_algorithms(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv
     unsigned int cnt  = fips ? algo_pubkey_fips_cnt : algo_pubkey_cnt;
     ERL_NIF_TERM list = enif_make_list_from_array(env, algo_pubkey, cnt);
 
-#ifdef HAS_3_0_API
+#if defined(HAS_3_0_API) || defined(HAS_AWSLC)
     list = build_pkey_type_list(env, list, fips);
 #endif
     return list;
@@ -755,4 +757,3 @@ void init_rsa_opts_types(ErlNifEnv* env) {
 
     ASSERT(algo_rsa_opts_cnt <= sizeof(algo_rsa_opts)/sizeof(ERL_NIF_TERM));
 }
-

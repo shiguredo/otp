@@ -39,6 +39,12 @@ struct pkey_type_t {
         ERL_NIF_TERM atom;      // after init
     }name;
     const int evp_pkey_id;
+#ifdef HAS_AWSLC
+    /* The concrete ML-DSA parameter set. AWS-LC uses EVP_PKEY_PQDSA as the
+       key type for all ML-DSA variants and selects the parameter set with
+       EVP_PKEY_CTX_pqdsa_set_params() instead. */
+    const int aws_lc_nid;
+#endif
     union {
         const char* alg_str;    // before init
 #ifdef HAS_PREFETCH_SIGN_INIT

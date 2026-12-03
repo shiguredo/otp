@@ -25,11 +25,289 @@
 #include "bn.h"
 #include "pkey.h"
 
+#if defined(HAS_AWSLC) && defined(HAVE_ML_KEM)
+static int aws_lc_kem_nid(ERL_NIF_TERM alg)
+{
+    if (alg == atom_mlkem512) {
+        return NID_MLKEM512;
+    }
+    if (alg == atom_mlkem768) {
+        return NID_MLKEM768;
+    }
+    if (alg == atom_mlkem1024) {
+        return NID_MLKEM1024;
+    }
+    return NID_undef;
+}
+
+static int aws_lc_kem_key_sizes(int nid, size_t *public_key_len,
+                                size_t *secret_key_len)
+{
+    /* FIPS 203, Table 3. */
+    switch (nid) {
+    case NID_MLKEM512:
+        *public_key_len = 800;
+        *secret_key_len = 1632;
+        return 1;
+    case NID_MLKEM768:
+        *public_key_len = 1184;
+        *secret_key_len = 2400;
+        return 1;
+    case NID_MLKEM1024:
+        *public_key_len = 1568;
+        *secret_key_len = 3168;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* H(ek) and z are each 32 bytes in a FIPS 203 decapsulation key. */
+#define AWS_LC_MLKEM_DK_TRAILER_LEN 64
+
+/*
+ * Import a FIPS 203 decapsulation key. The key contains the matching
+ * encapsulation key, so build both halves and run the pairwise consistency
+ * test that AWS-LC's raw-key constructors do not perform themselves.
+ */
+static EVP_PKEY *aws_lc_kem_import_private_key(ErlNifEnv* env,
+                                               int nid,
+                                               const ErlNifBinary *priv,
+                                               int arg_num,
+                                               ERL_NIF_TERM *err_return)
+{
+    EVP_PKEY *pkey;
+    size_t public_key_len, secret_key_len;
+
+    if (!aws_lc_kem_key_sizes(nid, &public_key_len, &secret_key_len)) {
+        assign_goto(*err_return, err, EXCP_BADARG_N(env, arg_num, "Invalid private key"));
+    }
+    if (priv->size != secret_key_len) {
+        assign_goto(*err_return, err, EXCP_BADARG_N(env, arg_num, "Invalid private key size"));
+    }
+
+    pkey = EVP_PKEY_kem_new_raw_key(nid,
+                                    priv->data + priv->size - public_key_len -
+                                        AWS_LC_MLKEM_DK_TRAILER_LEN,
+                                    public_key_len,
+                                    priv->data, priv->size);
+    if (pkey == NULL) {
+        assign_goto(*err_return, err, EXCP_ERROR_N(env, arg_num, "Can't create PKEY from raw key"));
+    }
+
+    if (EVP_PKEY_kem_check_key(pkey) != 1) {
+        EVP_PKEY_free(pkey);
+        assign_goto(*err_return, err, EXCP_BADARG_N(env, arg_num, "Invalid private key"));
+    }
+
+    return pkey;
+
+ err:
+    return NULL;
+}
+
+static ERL_NIF_TERM aws_lc_kem_generate_key(ErlNifEnv* env,
+                                            ERL_NIF_TERM alg,
+                                            ERL_NIF_TERM priv_arg)
+{
+    int nid = aws_lc_kem_nid(alg);
+    EVP_PKEY_CTX *ctx = NULL;
+    EVP_PKEY *pkey = NULL;
+    ErlNifBinary priv;
+    size_t public_key_len, secret_key_len;
+    size_t key_len;
+    unsigned char *out_pub = NULL, *out_priv = NULL;
+    ERL_NIF_TERM public_bin, private_bin, ret;
+
+    if (nid == NID_undef) {
+        assign_goto(ret, err, EXCP_BADARG_N(env, 0, "Bad key type"));
+    }
+    if (!aws_lc_kem_key_sizes(nid, &public_key_len, &secret_key_len)) {
+        assign_goto(ret, err, EXCP_BADARG_N(env, 0, "Bad key type"));
+    }
+
+    if (priv_arg == atom_undefined) {
+        if ((ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_KEM, NULL)) == NULL) {
+            assign_goto(ret, err, EXCP_ERROR(env, "Can't make context"));
+        }
+        if (EVP_PKEY_CTX_kem_set_params(ctx, nid) != 1) {
+            assign_goto(ret, err, EXCP_ERROR(env, "Can't set KEM parameters"));
+        }
+        if (EVP_PKEY_keygen_init(ctx) != 1) {
+            assign_goto(ret, err, EXCP_ERROR(env, "Can't EVP_PKEY_keygen_init"));
+        }
+        if (EVP_PKEY_keygen(ctx, &pkey) != 1) {
+            assign_goto(ret, err, EXCP_ERROR(env, "Can't EVP_PKEY_keygen"));
+        }
+    }
+    else {
+        if (!enif_inspect_binary(env, priv_arg, &priv)) {
+            assign_goto(ret, err, EXCP_BADARG_N(env, 1, "Invalid private key"));
+        }
+        pkey = aws_lc_kem_import_private_key(env, nid, &priv, 1, &ret);
+        if (pkey == NULL) {
+            goto err;
+        }
+    }
+
+    key_len = public_key_len;
+    if ((out_pub = enif_make_new_binary(env, key_len, &public_bin)) == NULL) {
+        assign_goto(ret, err, EXCP_ERROR(env, "Can't allocate"));
+    }
+    if (EVP_PKEY_get_raw_public_key(pkey, out_pub, &key_len) != 1) {
+        assign_goto(ret, err, EXCP_ERROR_N(env, 1, "Can't EVP_PKEY_get_raw_public_key"));
+    }
+    if (key_len != public_key_len) {
+        assign_goto(ret, err, EXCP_ERROR(env, "Wrong public key size"));
+    }
+
+    key_len = secret_key_len;
+    if ((out_priv = enif_make_new_binary(env, key_len, &private_bin)) == NULL) {
+        assign_goto(ret, err, EXCP_ERROR(env, "Can't allocate"));
+    }
+    if (EVP_PKEY_get_raw_private_key(pkey, out_priv, &key_len) != 1) {
+        assign_goto(ret, err, EXCP_ERROR_N(env, 1, "Can't EVP_PKEY_get_raw_private_key"));
+    }
+    if (key_len != secret_key_len) {
+        assign_goto(ret, err, EXCP_ERROR(env, "Wrong private key size"));
+    }
+
+    ret = enif_make_tuple2(env, public_bin, private_bin);
+    goto done;
+
+ err:
+ done:
+    if (pkey) {
+        EVP_PKEY_free(pkey);
+    }
+    if (ctx) {
+        EVP_PKEY_CTX_free(ctx);
+    }
+    return ret;
+}
+
+static ERL_NIF_TERM aws_lc_encapsulate_key(ErlNifEnv* env,
+                                           ERL_NIF_TERM alg,
+                                           ERL_NIF_TERM public_key)
+{
+    int nid = aws_lc_kem_nid(alg);
+    EVP_PKEY_CTX *ctx = NULL;
+    EVP_PKEY *peer_pkey = NULL;
+    ErlNifBinary peer_bin;
+    size_t encaps_len, secret_len;
+    unsigned char *encaps_data, *secret_data;
+    ERL_NIF_TERM encaps_bin, secret_bin, ret;
+
+    if (nid == NID_undef) {
+        assign_goto(ret, err, EXCP_BADARG_N(env, 0, "Bad key type"));
+    }
+    if (!enif_inspect_binary(env, public_key, &peer_bin)) {
+        assign_goto(ret, err, EXCP_BADARG_N(env, 1, "Invalid public key"));
+    }
+
+    peer_pkey = EVP_PKEY_kem_new_raw_public_key(nid, peer_bin.data, peer_bin.size);
+    if (peer_pkey == NULL) {
+        assign_goto(ret, err, EXCP_ERROR_N(env, 1, "Can't create PKEY from raw key"));
+    }
+
+    if ((ctx = EVP_PKEY_CTX_new(peer_pkey, NULL)) == NULL) {
+        assign_goto(ret, err, EXCP_ERROR(env, "Can't create PKEY_CTX from key"));
+    }
+    if (EVP_PKEY_encapsulate(ctx, NULL, &encaps_len, NULL, &secret_len) != 1) {
+        assign_goto(ret, err, EXCP_ERROR(env, "Can't get encapsulate sizes"));
+    }
+    encaps_data = enif_make_new_binary(env, encaps_len, &encaps_bin);
+    secret_data = enif_make_new_binary(env, secret_len, &secret_bin);
+    if (encaps_data == NULL || secret_data == NULL) {
+        assign_goto(ret, err, EXCP_ERROR(env, "Can't allocate"));
+    }
+    if (EVP_PKEY_encapsulate(ctx, encaps_data, &encaps_len,
+                             secret_data, &secret_len) != 1) {
+        assign_goto(ret, err, EXCP_ERROR(env, "Can't encapsulate"));
+    }
+
+    ret = enif_make_tuple2(env, secret_bin, encaps_bin);
+
+ err:
+    if (peer_pkey) {
+        EVP_PKEY_free(peer_pkey);
+    }
+    if (ctx) {
+        EVP_PKEY_CTX_free(ctx);
+    }
+    return ret;
+}
+
+static ERL_NIF_TERM aws_lc_decapsulate_key(ErlNifEnv* env,
+                                           ERL_NIF_TERM alg,
+                                           ERL_NIF_TERM private_key,
+                                           ERL_NIF_TERM encapsulated)
+{
+    int nid = aws_lc_kem_nid(alg);
+    EVP_PKEY_CTX *ctx = NULL;
+    EVP_PKEY *my_pkey = NULL;
+    ErlNifBinary priv, encaps;
+    size_t secret_len;
+    unsigned char *secret_data;
+    ERL_NIF_TERM secret_bin, ret;
+
+    if (nid == NID_undef) {
+        assign_goto(ret, err, EXCP_BADARG_N(env, 0, "Bad key type"));
+    }
+    if (!enif_inspect_binary(env, private_key, &priv)) {
+        assign_goto(ret, err, EXCP_BADARG_N(env, 1, "Invalid private key"));
+    }
+    if (!enif_inspect_binary(env, encapsulated, &encaps)) {
+        assign_goto(ret, err, EXCP_BADARG_N(env, 2, "Invalid encapsulated secret"));
+    }
+
+    /*
+     * The OTP API receives the raw decapsulation key on every call, so the
+     * import also runs the pairwise consistency test. This matches the
+     * import-time validation in the OpenSSL backend.
+     */
+    my_pkey = aws_lc_kem_import_private_key(env, nid, &priv, 1, &ret);
+    if (my_pkey == NULL) {
+        goto err;
+    }
+
+    if ((ctx = EVP_PKEY_CTX_new(my_pkey, NULL)) == NULL) {
+        assign_goto(ret, err, EXCP_ERROR(env, "Can't create PKEY_CTX from key"));
+    }
+    if (EVP_PKEY_decapsulate(ctx, NULL, &secret_len,
+                             encaps.data, encaps.size) != 1) {
+        assign_goto(ret, err, EXCP_ERROR(env, "Can't get decapsulate size"));
+    }
+    secret_data = enif_make_new_binary(env, secret_len, &secret_bin);
+    if (secret_data == NULL) {
+        assign_goto(ret, err, EXCP_ERROR(env, "Can't allocate"));
+    }
+    if (EVP_PKEY_decapsulate(ctx, secret_data, &secret_len,
+                             encaps.data, encaps.size) != 1) {
+        assign_goto(ret, err, EXCP_ERROR(env, "Can't decapsulate"));
+    }
+
+    ret = secret_bin;
+
+ err:
+    if (my_pkey) {
+        EVP_PKEY_free(my_pkey);
+    }
+    if (ctx) {
+        EVP_PKEY_CTX_free(ctx);
+    }
+    return ret;
+}
+#endif
+
 /* (Type, OthersPublicKey) -> {Secret, EncapSecret}
  */
 ERL_NIF_TERM encapsulate_key_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
 {
 #ifdef HAVE_ML_KEM
+# ifdef HAS_AWSLC
+    return aws_lc_encapsulate_key(env, argv[0], argv[1]);
+# else
     EVP_PKEY_CTX *ctx = NULL;
     EVP_PKEY *peer_pkey = NULL;
     size_t encaps_len, secret_len;
@@ -70,6 +348,7 @@ err:
         EVP_PKEY_CTX_free(ctx);
     }
     return ret;
+# endif
 #else
     return RAISE_NOTSUP(env);
 #endif
@@ -80,6 +359,9 @@ err:
 ERL_NIF_TERM decapsulate_key_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
 {
 #ifdef HAVE_ML_KEM
+# ifdef HAS_AWSLC
+    return aws_lc_decapsulate_key(env, argv[0], argv[1], argv[2]);
+# else
     EVP_PKEY_CTX *ctx = NULL;
     EVP_PKEY *my_pkey = NULL;
     size_t secret_len;
@@ -123,6 +405,7 @@ err:
         EVP_PKEY_CTX_free(ctx);
     }
     return ret;
+# endif
 #else
     return RAISE_NOTSUP(env);
 #endif
@@ -232,6 +515,13 @@ ERL_NIF_TERM evp_generate_key_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM a
     unsigned char *out_pub = NULL, *out_priv = NULL;
     struct pkey_type_t *pkey_type = get_pkey_type(argv[0]);
 
+# if defined(HAS_AWSLC) && defined(HAVE_ML_KEM)
+    if (argv[0] == atom_mlkem512 ||
+        argv[0] == atom_mlkem768 ||
+        argv[0] == atom_mlkem1024) {
+        return aws_lc_kem_generate_key(env, argv[0], argv[1]);
+    }
+# endif
     if (pkey_type) {
         type = pkey_type->evp_pkey_id;
     }
@@ -252,6 +542,7 @@ ERL_NIF_TERM evp_generate_key_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM a
         type = EVP_PKEY_ED448;
 #endif
 #ifdef HAVE_ML_KEM
+# ifndef HAS_AWSLC
     else if (argv[0] == atom_mlkem512) {
         type = NID_ML_KEM_512;
     } else if (argv[0] == atom_mlkem768) {
@@ -259,6 +550,7 @@ ERL_NIF_TERM evp_generate_key_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM a
     } else if (argv[0] == atom_mlkem1024) {
         type = NID_ML_KEM_1024;
     }
+# endif
 #endif
     else {
         assign_goto(ret, err, EXCP_BADARG_N(env, 0, "Bad key type"));
@@ -267,6 +559,12 @@ ERL_NIF_TERM evp_generate_key_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM a
     if (argv[1] == atom_undefined) {
         if ((ctx = EVP_PKEY_CTX_new_id(type, NULL)) == NULL)
             assign_goto(ret, err, EXCP_ERROR(env, "Can't make context"));
+#ifdef HAS_AWSLC
+        if (pkey_type &&
+            pkey_type->evp_pkey_id == EVP_PKEY_PQDSA &&
+            EVP_PKEY_CTX_pqdsa_set_params(ctx, pkey_type->aws_lc_nid) != 1)
+            assign_goto(ret, err, EXCP_ERROR(env, "Can't set PQDSA parameters"));
+#endif
         if (EVP_PKEY_keygen_init(ctx) != 1)
             assign_goto(ret, err, EXCP_ERROR(env, "Can't EVP_PKEY_keygen_init"));
         if (EVP_PKEY_keygen(ctx, &pkey) != 1)
@@ -295,6 +593,22 @@ ERL_NIF_TERM evp_generate_key_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM a
     else {
         if (!enif_inspect_binary(env, argv[1], &prv_key))
             assign_goto(ret, err, EXCP_ERROR_N(env, 1, "Can't get max size"));
+#ifdef HAS_AWSLC
+        if (pkey_type && pkey_type->evp_pkey_id == EVP_PKEY_PQDSA) {
+            /*
+             * AWS-LC accepts a 32-byte ML-DSA seed here in addition to an
+             * expanded key. Keep this as an AWS-LC-only extension; the
+             * signing path validates the {seed, ...} / {expandedkey, ...}
+             * tag before importing the key.
+             */
+            pkey = EVP_PKEY_pqdsa_new_raw_private_key(pkey_type->aws_lc_nid,
+                                                      prv_key.data,
+                                                      prv_key.size);
+            if (pkey == NULL)
+                assign_goto(ret, err, EXCP_ERROR_N(env, 1, "Can't create PKEY from raw key"));
+        }
+        else
+#endif
         if ((pkey = EVP_PKEY_new_raw_private_key(type, NULL, prv_key.data, prv_key.size)) == NULL)
             assign_goto(ret, err, EXCP_ERROR_N(env, 1, "Can't EVP_PKEY_new_raw_private_key"));
     }
@@ -328,4 +642,3 @@ ERL_NIF_TERM evp_generate_key_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM a
     return EXCP_NOTSUP(env, "EVP key generation not supported");
 #endif
 }
-
