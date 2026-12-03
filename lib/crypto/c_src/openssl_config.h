@@ -474,6 +474,17 @@ static inline int otp_aws_lc_evp_cipher_type(const EVP_CIPHER *cipher)
 #  endif
 #endif
 
+/* AWS-LC provides ML-KEM and ML-DSA, but through its own EVP_PKEY_KEM and
+ * EVP_PKEY_PQDSA interfaces rather than the OpenSSL 3.5 provider API. */
+#ifdef HAS_AWSLC
+#  if defined(NID_MLKEM512) && defined(NID_MLKEM768) && defined(NID_MLKEM1024)
+#    define HAVE_ML_KEM
+#  endif
+#  if defined(NID_MLDSA44) && defined(NID_MLDSA65) && defined(NID_MLDSA87)
+#    define HAVE_ML_DSA
+#  endif
+#endif
+
 #if defined(HAS_ENGINE_SUPPORT)
 # include <openssl/engine.h>
 #endif
